@@ -1,0 +1,413 @@
+local cloneref = cloneref or clonereference or function(x) return x end
+local Players = cloneref(game:GetService("Players"))
+local RunService = cloneref(game:GetService("RunService"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+local Workspace = cloneref(game:GetService("Workspace"))
+
+local LocalPlayer = Players.LocalPlayer
+local BIND_NAME = "BloodhookSmartAim"
+local ENV = (typeof(getgenv) == "function" and getgenv()) or _G
+
+if type(ENV.__BLOODHOOK_CLEANUP) == "function" then
+    pcall(ENV.__BLOODHOOK_CLEANUP)
+end
+
+local Config = {
+    WallCheck = true,
+    WallClampPredict = true,
+    UsePingComp = true,
+    PingScale = 0.5,
+    MaxPingComp = 0.20,
+    ExtraLead = 0.025,
+    MaxLeadTime = 1.25,
+    MaxTargetSpeed = 120,
+    CloseRangeFull = 14,
+    PointBlankDist = 5.5,
+    FinalSnapWindow = 0.14,
+    ReleaseGrace = 0.04,
+    TrackSmooth = 0.45,
+    TargetRefresh = 0.08,
+    StickyBonus = 0.28,
+    JukeMinScale = 0.35,
+}
+
+local FLAT = Vector3.new(1, 0, 1)
+local RayParams = RaycastParams.new()
+RayParams.FilterType = Enum.RaycastFilterType.Exclude
+RayParams.RespectCanCollide = true
+RayParams.IgnoreWater = true
+pcall(function() RayParams.CollisionGroup = "Killers" end)
+
+local State = {
+    Active = false,
+    Actor = nil,
+    Target = nil,
+    CastTrack = nil,
+    LastAnimTime = nil,
+    CastStart = nil,
+    SavedHum = nil,
+    SavedAutoRotate = nil,
+    RefreshAcc = 0,
+    ActorScanAcc = 0.2,
+    ActorsMod = nil,
+    LastActorsTry = -math.huge,
+    HeartbeatConn = nil,
+    AncestryConn = nil,
+    Motion = setmetatable({}, { __mode = "k" }),
+}
+
+local function isNosferatuKiller(char)
+    if not char or not char.Parent or char.Parent.Name ~= "Killers" then
+        return false
+    end
+    return char.Name == "Nosferatu" or char:GetAttribute("CharacterName") == "Nosferatu"
+end
+
+local function getSurvivorsFolder()
+    local pf = Workspace:FindFirstChild("Players")
+    return pf and pf:FindFirstChild("Survivors") or nil
+end
+
+local function updateRayFilter(rig)
+    local pf = Workspace:FindFirstChild("Players")
+    RayParams.FilterDescendantsInstances = pf and { pf } or (rig and { rig } or {})
+end
+
+local function getPingLead()
+    if not Config.UsePingComp then return 0 end
+    local ok, ping = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+    return (ok and type(ping) == "number" and ping > 0) and math.clamp(ping * Config.PingScale, 0, Config.MaxPingComp) or 0
+end
+
+local function lookupActor()
+    if not State.ActorsMod and (os.clock() - State.LastActorsTry) >= 2 then
+        State.LastActorsTry = os.clock()
+        local ok, mod = pcall(require, ReplicatedStorage.Modules.Gameplay.Actors)
+        if ok and type(mod) == "table" then State.ActorsMod = mod end
+    end
+    local actors = State.ActorsMod and State.ActorsMod.CurrentActors
+    if type(actors) ~= "table" then return nil end
+
+    local function valid(a)
+        return type(a) == "table"
+            and not a.Destroyed
+            and a.ActorName == "Nosferatu"
+            and (a.Player == LocalPlayer or a.Rig == LocalPlayer.Character)
+            and typeof(a.Rig) == "Instance"
+            and a.Rig.Parent ~= nil
+            and type(a.Config) == "table"
+            and type(a.Config.Uppercut) == "table"
+    end
+
+    if valid(actors[LocalPlayer]) then return actors[LocalPlayer] end
+    local char = LocalPlayer.Character
+    if char and valid(actors[char]) then return actors[char] end
+    for _, a in pairs(actors) do
+        if valid(a) then return a end
+    end
+    return nil
+end
+
+local function restoreAutoRotate()
+    if State.SavedHum and State.SavedHum.Parent then
+        State.SavedHum.AutoRotate = State.SavedAutoRotate
+    end
+    State.SavedHum = nil
+    State.SavedAutoRotate = nil
+end
+
+local function clearCast()
+    restoreAutoRotate()
+    State.CastTrack = nil
+    State.LastAnimTime = nil
+    State.CastStart = nil
+    State.Target = nil
+    State.RefreshAcc = Config.TargetRefresh
+end
+
+local function getLiveRoot(model, folder, origin, maxRange)
+    if typeof(model) ~= "Instance" or not folder or model.Parent ~= folder then return nil end
+    local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not root or not root:IsA("BasePart") or not hum or hum.Health <= 0 then return nil end
+    if (root.Position - origin).Magnitude > maxRange then return nil end
+    return root
+end
+
+local function updateMotion(dt)
+    local folder = getSurvivorsFolder()
+    if not folder then return end
+    local now = os.clock()
+    local blend = 1 - math.exp(-14 * math.max(dt, 0.001))
+
+    for _, model in ipairs(folder:GetChildren()) do
+        if model:IsA("Model") then
+            local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if root and root:IsA("BasePart") and hum and hum.Health > 0 then
+                local rawVel = root.AssemblyLinearVelocity * FLAT
+                if rawVel.Magnitude > Config.MaxTargetSpeed then rawVel = Vector3.zero end
+                local moveVel = (hum.MoveDirection * FLAT) * hum.WalkSpeed
+                if moveVel.Magnitude > 1 and rawVel.Magnitude > 1 then
+                    rawVel = rawVel:Lerp(moveVel, 0.25)
+                end
+
+                local entry = State.Motion[model]
+                if not entry or (now - entry.t) > 0.5 then
+                    State.Motion[model] = {
+                        vel = rawVel,
+                        dir = rawVel.Magnitude > 1.5 and rawVel.Unit or Vector3.zero,
+                        consistency = 1.0,
+                        t = now,
+                    }
+                else
+                    entry.vel = entry.vel:Lerp(rawVel, blend)
+                    if rawVel.Magnitude > 2.5 then
+                        local curDir = rawVel.Unit
+                        if entry.dir.Magnitude > 0.5 then
+                            local targetCons = math.clamp((entry.dir:Dot(curDir) + 1) * 0.5, Config.JukeMinScale, 1.0)
+                            entry.consistency += (targetCons - entry.consistency) * 0.22
+                        end
+                        entry.dir = curDir
+                    else
+                        entry.consistency += (1.0 - entry.consistency) * 0.18
+                    end
+                    entry.t = now
+                end
+            end
+        end
+    end
+end
+
+local function solveInterceptTime(relPos, targetVel, projSpeed)
+    if projSpeed <= 0 then return 0 end
+    local a = targetVel:Dot(targetVel) - projSpeed * projSpeed
+    local b = 2 * relPos:Dot(targetVel)
+    local c = relPos:Dot(relPos)
+    if c < 0.0001 then return 0 end
+    if math.abs(a) < 0.0001 then
+        return (math.abs(b) > 0.0001 and (-c / b) >= 0) and (-c / b) or (relPos.Magnitude / projSpeed)
+    end
+    local disc = b * b - 4 * a * c
+    if disc >= 0 then
+        local sq = math.sqrt(disc)
+        local t1, t2 = (-b - sq) / (2 * a), (-b + sq) / (2 * a)
+        local best = math.huge
+        if t1 >= 0 then best = t1 end
+        if t2 >= 0 and t2 < best then best = t2 end
+        if best < math.huge then return best end
+    end
+    return relPos.Magnitude / projSpeed
+end
+
+local function selectBestTarget(rig, origin, maxRange)
+    local folder = getSurvivorsFolder()
+    if not folder then return nil end
+
+    local cam = Workspace.CurrentCamera
+    local look = (cam and cam.CFrame.LookVector or rig.PrimaryPart.CFrame.LookVector) * FLAT
+    look = look.Magnitude > 0.001 and look.Unit or Vector3.new(0, 0, -1)
+
+    if Config.WallCheck then updateRayFilter(rig) end
+    local bestClear, bestClearScore = nil, math.huge
+    local bestAny, bestAnyScore = nil, math.huge
+
+    for _, model in ipairs(folder:GetChildren()) do
+        if model:IsA("Model") then
+            local root = getLiveRoot(model, folder, origin, maxRange)
+            if root then
+                local delta = root.Position - origin
+                local dist = delta.Magnitude
+                local flat = delta * FLAT
+                local dir = flat.Magnitude > 0.001 and flat.Unit or look
+                local anglePenalty = (1 - math.clamp(look:Dot(dir), -1, 1)) * 0.5
+                local score = (dist / math.max(maxRange, 1)) * 0.62 + anglePenalty * 0.38
+                if model == State.Target then score *= (1 - Config.StickyBonus) end
+
+                local clear = (not Config.WallCheck) or dist <= 0.5 or (Workspace:Raycast(origin, delta, RayParams) == nil)
+                if clear and score < bestClearScore then
+                    bestClearScore, bestClear = score, model
+                end
+                if score < bestAnyScore then
+                    bestAnyScore, bestAny = score, model
+                end
+            end
+        end
+    end
+
+    return bestClear or bestAny
+end
+
+local function computeAimPoint(rig, targetModel, targetRoot, origin, projSpeed, remWindup)
+    local targetPos = targetRoot.Position
+    local dist = (targetPos - origin).Magnitude
+    if dist <= Config.PointBlankDist then return targetPos end
+
+    local entry = State.Motion[targetModel]
+    local vel = entry and entry.vel or (targetRoot.AssemblyLinearVelocity * FLAT)
+    if vel.Magnitude > Config.MaxTargetSpeed then vel = Vector3.zero end
+    local consistency = entry and entry.consistency or 1.0
+
+    local rangeScale = math.clamp((dist - Config.PointBlankDist) / math.max(Config.CloseRangeFull - Config.PointBlankDist, 1), 0.25, 1.0)
+    local effectiveVel = vel * (consistency * rangeScale)
+
+    local baseDelay = math.max(0, remWindup) + Config.ExtraLead + getPingLead()
+    local flightTime = solveInterceptTime((targetPos + effectiveVel * baseDelay) - origin, effectiveVel, projSpeed)
+    local predicted = targetPos + effectiveVel * math.clamp(baseDelay + flightTime, 0, Config.MaxLeadTime)
+
+    if Config.WallClampPredict then
+        local moveDelta = predicted - targetPos
+        if moveDelta.Magnitude > 0.5 then
+            updateRayFilter(rig)
+            local hit = Workspace:Raycast(targetPos, moveDelta, RayParams)
+            if hit then predicted = hit.Position - moveDelta.Unit * 1.2 end
+        end
+    end
+
+    return predicted
+end
+
+local function onRender(dt)
+    local actor = State.Actor
+    if not actor or actor.Destroyed or not actor.Rig or not actor.Rig.Parent then
+        clearCast()
+        return
+    end
+
+    local rig = actor.Rig
+    local root = rig.PrimaryPart or rig:FindFirstChild("HumanoidRootPart")
+    local hum = rig:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 or root.Anchored then
+        clearCast()
+        return
+    end
+
+    local anims = actor.Animations
+    local uppercutTrack = anims and anims.Uppercut
+    local pullTrack = anims and anims.UppercutPullingLoop
+    local winTrack = anims and anims.UppercutWinner
+
+    if not uppercutTrack or not uppercutTrack.IsPlaying or uppercutTrack.WeightTarget <= 0
+        or (pullTrack and pullTrack.IsPlaying and pullTrack.WeightTarget > 0)
+        or (winTrack and winTrack.IsPlaying and winTrack.WeightTarget > 0) then
+        clearCast()
+        return
+    end
+
+    local now = os.clock()
+    local animPos = uppercutTrack.TimePosition
+    if uppercutTrack ~= State.CastTrack or (State.LastAnimTime and animPos < State.LastAnimTime - 0.1) then
+        clearCast()
+        State.CastTrack = uppercutTrack
+        local spd = math.abs(uppercutTrack.Speed)
+        State.CastStart = now - animPos / (spd > 0.001 and spd or 1)
+    end
+    State.LastAnimTime = animPos
+
+    local cfg = actor.Config.Uppercut
+    local remWindup = (cfg.Windup or (5 / 6)) - (now - State.CastStart)
+    if remWindup < -Config.ReleaseGrace then
+        restoreAutoRotate()
+        State.Target = nil
+        return
+    end
+
+    local projSpeed = cfg.ProjectileSpeed or 330
+    local projLife = cfg.ProjectileLifetime or (1 / 3)
+    if projSpeed <= 0 or projLife <= 0 then clearCast(); return end
+
+    local maxRange = projSpeed * projLife
+    State.RefreshAcc += dt
+    if State.RefreshAcc >= Config.TargetRefresh or not State.Target then
+        State.RefreshAcc = 0
+        State.Target = selectBestTarget(rig, root.Position, maxRange)
+    end
+
+    local targetRoot = getLiveRoot(State.Target, getSurvivorsFolder(), root.Position, maxRange)
+    if not targetRoot then
+        State.Target = nil
+        restoreAutoRotate()
+        return
+    end
+
+    local aimPos = computeAimPoint(rig, State.Target, targetRoot, root.Position, projSpeed, math.max(0, remWindup))
+    local flatTarget = Vector3.new(aimPos.X, root.Position.Y, aimPos.Z)
+    if (flatTarget - root.Position).Magnitude < 0.001 then return end
+
+    if State.SavedHum ~= hum then
+        restoreAutoRotate()
+        State.SavedHum = hum
+        State.SavedAutoRotate = hum.AutoRotate
+        hum.AutoRotate = false
+    end
+
+    local desired = CFrame.lookAt(root.Position, flatTarget)
+    local alpha = (remWindup <= Config.FinalSnapWindow) and 1 or (1 - (1 - Config.TrackSmooth) ^ (math.max(dt, 0) * 60))
+    root.CFrame = CFrame.new(root.Position) * root.CFrame.Rotation:Lerp(desired.Rotation, alpha)
+end
+
+local function stopRuntime()
+    if not State.Active then return end
+    State.Active = false
+    if State.HeartbeatConn then
+        State.HeartbeatConn:Disconnect()
+        State.HeartbeatConn = nil
+    end
+    pcall(RunService.UnbindFromRenderStep, RunService, BIND_NAME)
+    clearCast()
+    State.Actor = nil
+    table.clear(State.Motion)
+end
+
+local function startRuntime()
+    if State.Active then return end
+    State.Active = true
+    State.ActorScanAcc = 0.2
+    State.HeartbeatConn = RunService.Heartbeat:Connect(function(dt)
+        if not isNosferatuKiller(LocalPlayer.Character) then
+            stopRuntime()
+            return
+        end
+        updateMotion(dt)
+        State.ActorScanAcc += dt
+        if State.ActorScanAcc < 0.2 then return end
+        State.ActorScanAcc = 0
+        local found = lookupActor()
+        if found ~= State.Actor then
+            clearCast()
+            State.Actor = found
+        end
+    end)
+    RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 2, onRender)
+end
+
+local function evaluateCharacter(char)
+    if State.AncestryConn then
+        State.AncestryConn:Disconnect()
+        State.AncestryConn = nil
+    end
+    if not char then
+        stopRuntime()
+        return
+    end
+    local function check()
+        if isNosferatuKiller(char) then
+            startRuntime()
+        else
+            stopRuntime()
+        end
+    end
+    check()
+    State.AncestryConn = char.AncestryChanged:Connect(check)
+end
+
+local charAddedConn = LocalPlayer.CharacterAdded:Connect(evaluateCharacter)
+local charRemovingConn = LocalPlayer.CharacterRemoving:Connect(stopRuntime)
+evaluateCharacter(LocalPlayer.Character)
+
+ENV.__BLOODHOOK_CLEANUP = function()
+    stopRuntime()
+    if State.AncestryConn then State.AncestryConn:Disconnect(); State.AncestryConn = nil end
+    if charAddedConn then charAddedConn:Disconnect(); charAddedConn = nil end
+    if charRemovingConn then charRemovingConn:Disconnect(); charRemovingConn = nil end
+end
